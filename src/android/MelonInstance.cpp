@@ -12,6 +12,7 @@
 #include "DSi_I2C.h"
 #include "GPU3D_OpenGL.h"
 #include "MelonDS.h"
+#include "MelonDSAudio.h"
 #include "MelonInstance.h"
 #include "NDS.h"
 #include "NDSCart.h"
@@ -345,6 +346,10 @@ u32 MelonInstance::runFrame()
     }
 
     u32 nLines = nds->RunFrame();
+    if (MelonDSAndroid::isPitchSafeStretchingActive())
+    {
+        MelonDSAndroid::processEmulatorAudio(*this);
+    }
     retroAchievementsManager->FrameUpdate();
 
     if (!isRendererAccelerated)

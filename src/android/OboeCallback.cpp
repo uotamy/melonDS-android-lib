@@ -1,4 +1,5 @@
 #include "OboeCallback.h"
+#include "MelonDSAudio.h"
 #include "types.h"
 #include "Platform.h"
 #include "SPU.h"
@@ -29,7 +30,16 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
     int len_in = getNumSamplesOut(len);
     if (len_in > numFrames) len_in = numFrames;
 
-    int num_in = currentInstance->readAudioOutput((s16*) audioData, len_in);
+    int num_in = -1;
+    if (MelonDSAndroid::isPitchSafeStretchingActive())
+    {
+        num_in = MelonDSAndroid::readStretchedAudio((s16*) audioData, len_in);
+    }
+
+    if (num_in < 0)
+    {
+        num_in = currentInstance->readAudioOutput((s16*) audioData, len_in);
+    }
 
     if (num_in < 1)
     {
