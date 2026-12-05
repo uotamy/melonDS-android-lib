@@ -3,8 +3,79 @@
 #include "mic_blow.h"
 #include "OboeCallback.h"
 #include <oboe/Oboe.h>
+#include <algorithm>
+#include <atomic>
+#include <deque>
+#include <mutex>
 
 #define MIC_BUFFER_SIZE 2048
+
+namespace
+{
+// Fast-forward crackle fix (no pitch preservation): while fast-forward is
+// active, the core produces audio faster than real time and its output
+// buffer wraps, which the direct-read callback hears as harsh crackling.
+// Instead, the emulator thread drains the core output into this queue after
+// every frame and the callback reads from the queue. Excess audio is
+// dropped with a short crossfade so the splice does not click either.
+constexpr int kAudioChannels = 2;
+constexpr int kDrainChunkFrames = 2048;
+constexpr size_t kMaxBypassBufferFrames = 2880;   // 60ms at 48kHz
+constexpr size_t kBypassTargetFrames = 1440;      // 30ms at 48kHz
+constexpr size_t kCrossfadeFrames = 128;          // ~2.7ms at 48kHz
+
+std::mutex bypassMutex;
+std::atomic<bool> fastForwardBypassActive{false};
+
+bool currentFastForwardEnabled = false;
+float currentFastForwardMultiplier = 1.0f;
+
+std::deque<melonDS::s16> bypassPcmQueue;
+
+void syncBypassConfigLocked(bool soundEnabled)
+{
+    const bool nextActive = soundEnabled && currentFastForwardEnabled;
+    if (nextActive != fastForwardBypassActive.load(std::memory_order_relaxed))
+    {
+        bypassPcmQueue.clear();
+        fastForwardBypassActive.store(nextActive, std::memory_order_release);
+    }
+}
+
+void trimBypassQueueLocked()
+{
+    const size_t bufferedFrames = bypassPcmQueue.size() / kAudioChannels;
+    if (bufferedFrames <= kMaxBypassBufferFrames)
+    {
+        return;
+    }
+
+    const size_t framesToDrop = bufferedFrames - kBypassTargetFrames;
+    const size_t fadeFrames = std::min({kCrossfadeFrames, framesToDrop, bufferedFrames - framesToDrop});
+    if (fadeFrames > 0)
+    {
+        // Blend the tail of the dropped region into the head of the kept
+        // region before dropping, so the splice stays click-free.
+        const size_t preStart = framesToDrop - fadeFrames;
+        for (size_t i = 0; i < fadeFrames; i++)
+        {
+            const float t = static_cast<float>(i + 1) / static_cast<float>(fadeFrames + 1);
+            for (int ch = 0; ch < kAudioChannels; ch++)
+            {
+                const size_t dstIdx = (framesToDrop + i) * kAudioChannels + ch;
+                const size_t srcIdx = (preStart + i) * kAudioChannels + ch;
+                const float mixed = bypassPcmQueue[srcIdx] * (1.0f - t) + bypassPcmQueue[dstIdx] * t;
+                bypassPcmQueue[dstIdx] = static_cast<melonDS::s16>(mixed);
+            }
+        }
+    }
+
+    bypassPcmQueue.erase(
+        bypassPcmQueue.begin(),
+        bypassPcmQueue.begin() + static_cast<std::ptrdiff_t>(framesToDrop * kAudioChannels)
+    );
+}
+} // namespace
 
 std::weak_ptr<MelonDSAndroid::MelonInstance> activeInstance;
 
@@ -244,6 +315,11 @@ namespace MelonDSAndroid
         actualMicSource = audioSettings.micSource;
         currentAudioSettings = audioSettings;
 
+        {
+            std::lock_guard<std::mutex> lock(bypassMutex);
+            syncBypassConfigLocked(audioSettings.soundEnabled);
+        }
+
         if (audioSettings.soundEnabled)
             setupAudioOutputStream(audioSettings.audioLatency, audioSettings.volume);
 
@@ -277,6 +353,9 @@ namespace MelonDSAndroid
         }
 
         currentAudioSettings = audioSettings;
+
+        std::lock_guard<std::mutex> lock(bypassMutex);
+        syncBypassConfigLocked(audioSettings.soundEnabled);
     }
 
     void setAudioActiveInstance(std::shared_ptr<MelonInstance> instance)
@@ -288,6 +367,13 @@ namespace MelonDSAndroid
 
     void cleanupAudio()
     {
+        {
+            std::lock_guard<std::mutex> lock(bypassMutex);
+            fastForwardBypassActive.store(false, std::memory_order_release);
+            currentFastForwardEnabled = false;
+            bypassPcmQueue.clear();
+        }
+
         cleanupAudioOutputStream();
         cleanupMicInputStream();
     }
@@ -307,5 +393,90 @@ namespace MelonDSAndroid
 
         if (micInputStream)
             micInputStream->requestStop();
+
+        std::lock_guard<std::mutex> lock(bypassMutex);
+        bypassPcmQueue.clear();
+    }
+
+    void resetAudio()
+    {
+        std::lock_guard<std::mutex> lock(bypassMutex);
+        bypassPcmQueue.clear();
+    }
+
+    void setFastForwardSpeedState(bool enabled, float multiplier)
+    {
+        std::lock_guard<std::mutex> lock(bypassMutex);
+        currentFastForwardEnabled = enabled;
+        currentFastForwardMultiplier = multiplier;
+        syncBypassConfigLocked(currentAudioSettings.soundEnabled);
+    }
+
+    bool isFastForwardBypassActive()
+    {
+        return fastForwardBypassActive.load(std::memory_order_acquire);
+    }
+
+    void processEmulatorAudio(MelonInstance& instance)
+    {
+        if (!fastForwardBypassActive.load(std::memory_order_acquire))
+        {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(bypassMutex);
+        if (!fastForwardBypassActive.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+
+        // Drain everything the core has produced directly into the queue so
+        // the core output buffer can never wrap and tear the waveform.
+        s16 chunk[kDrainChunkFrames * kAudioChannels];
+        while (true)
+        {
+            const int readFrames = instance.readAudioOutput(chunk, kDrainChunkFrames);
+            if (readFrames <= 0)
+            {
+                break;
+            }
+            bypassPcmQueue.insert(
+                bypassPcmQueue.end(),
+                chunk,
+                chunk + static_cast<size_t>(readFrames) * kAudioChannels
+            );
+            if (readFrames < kDrainChunkFrames)
+            {
+                break;
+            }
+        }
+
+        trimBypassQueueLocked();
+    }
+
+    int readBypassAudio(s16* buffer, int maxFrames)
+    {
+        if (buffer == nullptr || maxFrames <= 0)
+        {
+            return 0;
+        }
+
+        std::lock_guard<std::mutex> lock(bypassMutex);
+        if (!fastForwardBypassActive.load(std::memory_order_relaxed))
+        {
+            return -1;
+        }
+
+        const size_t availableFrames = bypassPcmQueue.size() / kAudioChannels;
+        const size_t framesToRead = std::min(static_cast<size_t>(maxFrames), availableFrames);
+        const size_t samplesToRead = framesToRead * kAudioChannels;
+
+        for (size_t i = 0; i < samplesToRead; ++i)
+        {
+            buffer[i] = bypassPcmQueue.front();
+            bypassPcmQueue.pop_front();
+        }
+
+        return static_cast<int>(framesToRead);
     }
 }

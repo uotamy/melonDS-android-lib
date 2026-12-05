@@ -216,6 +216,7 @@ namespace MelonDSAndroid
 
     void reset()
     {
+        resetAudio();
         instance->reset();
     }
 
